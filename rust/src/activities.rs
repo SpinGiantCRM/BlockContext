@@ -42,21 +42,33 @@ let assessment=reset_assessment(client,t);let row=at(client,"observations.commis
 let values=&row["values"];let current=row["currentStateVerified"]==true;let remaining=nonnegative(&values["remainingBonusCommissions"]).filter(|n|n.fract()==0.&&*n<=100.);let bonus=values["dailyBonusAvailable"].as_bool();let seconds=nonnegative(&values["nextResetSecondsAtObservation"]).filter(|n|n.fract()==0.&&*n<=86400.);let reason=if !current{"saved_observation_does_not_establish_today"}else if values["availabilityEvidence"]=="validated_current_reward_previews"&&remaining==Some(0.){"validated_reward_previews_show_bonus_exhausted"}else if remaining.is_some(){if values["remainingCountEvidence"]=="explicit_counter_minus_observed_claims"{"explicit_counter_minus_observed_claims"}else{"explicit_current_displayed_remaining_counter"}}else{"bonus_marker_does_not_establish_remaining_count"};let replenished=has(values,"bonusRenewalObservedAt");let api=activity["evidence"].clone();merge(activity,json!({"resetAssessment":assessment,"status":if current&&(remaining.is_some()||bonus.is_some()){if remaining.is_some(){"known"}else{"partial"}}else{"unknown"},"remainingCharges":if current{remaining}else{None},"completedToday":if current{remaining.map(|n|n==0.).or_else(||bonus.filter(|b|*b).map(|_|false))}else{None},"dailyBonusAvailable":if current{remaining.map(|n|n>0.).or(bonus)}else{None},"usedCharges":null,"totalDailyCharges":null,"nextReset":null,"source":"client_observation","observedAt":row["observedAt"],"currentStateVerified":current,"lastObservation":{"remainingCharges":remaining,"dailyBonusAvailable":remaining.map(|n|n>0.).or(bonus),"nextResetSecondsAtObservation":seconds,"observedAt":row["observedAt"]},"reasonCode":reason,"claimTracking":{"observedClaimTransitions":values["observedClaimTransitions"],"observedBonusClaimTransitions":values["observedBonusClaimTransitions"],"scope":values["claimCountScope"],"completeDailyCount":false,"completionCounterIsNotClaimCounter":true},"bonusReplenishmentEvidence":if replenished{json!({"observedAfter":values["bonusRenewalAfter"],"observedBy":values["bonusRenewalObservedAt"],"exactResetTimeKnown":false,"fullRemainingCountKnown":false})}else{Value::Null},"resetCoverage":{"status":if seconds.is_some(){"observed"}else{"unknown"},"remainingSecondsAtObservation":seconds,"reasonCode":if seconds.is_some(){"displayed_duration_not_a_verified_live_countdown"}else{"reset_not_displayed_or_verified"}},"apiEvidence":api}))}).collect()
 }
 pub fn data_contract(sections: &Value, client: &Value) -> Value {
-    let profile_fields = arr(at(sections, "api_fields.data.fields"));
-    let garden_fields = arr(at(sections, "garden.data.apiFields.fields"));
-    let mut api = profile_fields.clone();
-    api.extend(
-        garden_fields
-            .iter()
-            .map(|f| merge(f.clone(), json!({"domain":"garden"}))),
-    );
+    let mut domains = std::collections::HashMap::new();
+    for field in at(sections, "api_fields.data.fields")
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(domain) = field["domain"].as_str() {
+            *domains.entry(domain.to_owned()).or_insert(0) += 1;
+        }
+    }
+    data_contract_counted(sections, &domains, client)
+}
+/// [`data_contract`] from the number of reported profile fields in each
+/// domain, for `sections` whose field lists are not loaded.
+pub fn data_contract_counted(
+    sections: &Value,
+    domains: &std::collections::HashMap<String, usize>,
+    client: &Value,
+) -> Value {
+    let garden_fields = at(sections, "garden.data.apiFields.fields")
+        .as_array()
+        .map_or(0, Vec::len);
+    let profile_count = |domain: &str| domains.get(domain).copied().unwrap_or(0);
     let observations = obj(&client["observations"]);
     let mut rows = vec![];
     for (domain, requirements) in REQUIREMENTS.as_object().unwrap() {
-        let fields = api
-            .iter()
-            .filter(|f| f["domain"] == *domain)
-            .collect::<Vec<_>>();
+        let fields = profile_count(domain) + if domain == "garden" { garden_fields } else { 0 };
         let keys = observations
             .keys()
             .filter(|key| {
@@ -71,18 +83,18 @@ pub fn data_contract(sections: &Value, client: &Value) -> Value {
             .collect::<Vec<_>>();
         let source_coverage = if domain == "garden" {
             Some(
-                json!({"profileMember":{"fieldCount":profile_fields.iter().filter(|f|f["domain"]=="garden").count(),"scope":"member"},"gardenEndpoint":{"fieldCount":garden_fields.len(),"scope":"shared_profile","status":sections["garden"]["status"].as_str().unwrap_or("unavailable"),"snapshot":at(sections,"garden.data.snapshot")},"greenhouse":{"scope":"member","status":at(sections,"garden.data.greenhouse.status").as_str().unwrap_or("unavailable"),"snapshot":at(sections,"garden.data.greenhouse.snapshot")}}),
+                json!({"profileMember":{"fieldCount":profile_count("garden"),"scope":"member"},"gardenEndpoint":{"fieldCount":garden_fields,"scope":"shared_profile","status":sections["garden"]["status"].as_str().unwrap_or("unavailable"),"snapshot":at(sections,"garden.data.snapshot")},"greenhouse":{"scope":"member","status":at(sections,"garden.data.greenhouse.status").as_str().unwrap_or("unavailable"),"snapshot":at(sections,"garden.data.greenhouse.snapshot")}}),
             )
         } else {
             None
         };
         for requirement in arr(requirements) {
             let requirement = requirement.as_str().unwrap();
-            let mut api = json!({"fieldCount":fields.len(),"section":sections[domain]["status"].as_str().unwrap_or("unavailable")});
+            let mut api = json!({"fieldCount":fields,"section":sections[domain]["status"].as_str().unwrap_or("unavailable")});
             if let Some(coverage) = &source_coverage {
                 api["sourceCoverage"] = coverage.clone()
             }
-            rows.push(json!({"id":format!("{domain}.{requirement}"),"domain":domain,"requirement":requirement,"status":if fields.is_empty()&&keys.is_empty(){"unknown"}else{"partial"},"lastKnownValue":null,"unit":null,"scope":"see_source_fields","observedAt":"see_response_metadata.retrievedAt","recommendedFallback":if keys.is_empty(){"View the relevant owner menu if the server sends that field there; otherwise it remains unavailable."}else{"Read the dated collector observation."},"semanticCoverage":"Domain evidence does not certify that this individual requirement is implemented.","api":api,"client":{"observationKeys":keys,"mode":"passive_already_received_owner_data"},"complete":false,"reasonCode":if fields.is_empty()&&keys.is_empty(){"not_exposed_in_available_sources"}else{"inspect_typed_section_and_source_field_coverage"}}));
+            rows.push(json!({"id":format!("{domain}.{requirement}"),"domain":domain,"requirement":requirement,"status":if fields==0&&keys.is_empty(){"unknown"}else{"partial"},"lastKnownValue":null,"unit":null,"scope":"see_source_fields","observedAt":"see_response_metadata.retrievedAt","recommendedFallback":if keys.is_empty(){"View the relevant owner menu if the server sends that field there; otherwise it remains unavailable."}else{"Read the dated collector observation."},"semanticCoverage":"Domain evidence does not certify that this individual requirement is implemented.","api":api,"client":{"observationKeys":keys,"mode":"passive_already_received_owner_data"},"complete":false,"reasonCode":if fields==0&&keys.is_empty(){"not_exposed_in_available_sources"}else{"inspect_typed_section_and_source_field_coverage"}}));
         }
     }
     json!({"status":"partial","data":{"requirements":rows,"requirementsCount":rows.len(),"domains":REQUIREMENTS.as_object().unwrap().keys().collect::<Vec<_>>(),"complete":false,"excluded":["user_goals","player_preferences","user_reported_facts","advice_history","recommendation_and_method_ranking"],"acquisition":{"api":"Explicit cached snapshots; live mode and rapid repeat snapshot requests are rejected.","client":"Live pollable owner observations; no API fallback, menu automation or server requests.","missing":"Unavailable or unsent data stays unknown, with a source reason."},"apiFieldCoverage":at(sections,"api_fields.data.coverage"),"missingDataReport":obj(sections).into_iter().filter(|(id,s)|id!="data_contract"&&s["status"]!="available").map(|(domain,s)|json!({"domain":domain,"status":s["status"],"reasonCode":at(&s,"data.reasonCode").as_str().unwrap_or("partial_typed_semantics_or_missing_fields"),"fallback":"Inspect source field map and collector observations; never infer zero or empty."})).collect::<Vec<_>>()},"warnings":["This is a requirements coverage registry, not a claim that the whole requested interface is complete. Generic reported fields may be available even when their game semantics or formulas are unverified."]})

@@ -29,6 +29,10 @@ path = "rust/tests/transports.rs"
 name = "experiments"
 path = "rust/tests/experiments.rs"
 
+[[test]]
+name = "snapshots"
+path = "rust/tests/snapshots.rs"
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"

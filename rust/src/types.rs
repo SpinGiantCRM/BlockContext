@@ -145,12 +145,16 @@ pub fn text(v: &Value, max: usize) -> Option<String> {
             .collect()
     })
 }
+static NUMERIC_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_:.-]{1,96}$").unwrap());
 pub fn numeric_map(v: &Value, limit: usize) -> Value {
     Value::Object(
-        obj(v)
+        v.as_object()
             .into_iter()
+            .flatten()
             .take(limit)
-            .filter(|(k, v)| re(r"^[a-zA-Z0-9_:.-]{1,96}$", k) && n(v).is_some())
+            .filter(|(k, v)| NUMERIC_KEY.is_match(k) && n(v).is_some())
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     )
 }
@@ -171,16 +175,16 @@ pub fn section(data: Value, present: bool, warnings: Vec<String>) -> Value {
     json!({"status":if !present{"unavailable"}else if warnings.is_empty(){"available"}else{"partial"},"data":data,"warnings":warnings})
 }
 pub fn merge(mut base: Value, extra: Value) -> Value {
-    if let (Some(a), Some(b)) = (base.as_object_mut(), extra.as_object()) {
-        a.extend(b.clone());
+    if let (Some(a), Value::Object(b)) = (base.as_object_mut(), extra) {
+        a.extend(b);
     }
     base
 }
+static UUID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("(?i)^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$").unwrap()
+});
 pub fn uuid(s: &str) -> Option<String> {
-    if !re(
-        "(?i)^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$",
-        s,
-    ) {
+    if !UUID.is_match(s) {
         return None;
     }
     Some(s.replace('-', "").to_lowercase())

@@ -36,8 +36,8 @@ pub fn reconcile(activity: &Value, client: &Value) -> Value {
     )
 }
 pub fn valid_table(v: &Value) -> bool {
-    !obj(v).is_empty()
-        && !(v.get("maximumCharges").is_some()
+    !(obj(v).is_empty()
+        || v.get("maximumCharges").is_some()
             && v.get("availableCharges").is_some()
             && count(&v["availableCharges"]) > count(&v["maximumCharges"]))
 }

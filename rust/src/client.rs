@@ -261,8 +261,7 @@ fn ledger_valid(v: &Value, t: i64) -> bool {
 fn commissions_valid(v: &Value, t: i64, read: &str) -> bool {
     let count = v["remainingBonusCommissions"].integer();
     let bonus = v["dailyBonusAvailable"].as_bool();
-    !obj(v).is_empty()
-        && !(count == Some(0) && bonus == Some(true))
+    !(obj(v).is_empty() || count == Some(0) && bonus == Some(true))
         && !(bonus == Some(false)
             && (count != Some(0)
                 || v["availabilityEvidence"] != "validated_current_reward_previews"))

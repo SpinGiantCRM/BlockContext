@@ -384,10 +384,7 @@ if data["success"]==false{return Err(AppError::new("UPSTREAM_REJECTED","Hypixel 
                 "bazaar",
             )
             .await?;
-        if !raw["products"]
-            .as_object()
-            .is_some_and(|o| o.len() <= 10000)
-        {
+        if raw["products"].as_object().is_none_or(|o| o.len() > 10000) {
             return Err(AppError::retry(
                 "UPSTREAM_INVALID",
                 "Hypixel returned an invalid Bazaar snapshot.",
@@ -416,7 +413,7 @@ if data["success"]==false{return Err(AppError::new("UPSTREAM_REJECTED","Hypixel 
             )
             .await?;
         if raw["page"].unsigned() != Some(page as u64)
-            || !raw["auctions"].as_array().is_some_and(|a| a.len() <= 1000)
+            || raw["auctions"].as_array().is_none_or(|a| a.len() > 1000)
         {
             return Err(AppError::retry(
                 "UPSTREAM_INVALID",

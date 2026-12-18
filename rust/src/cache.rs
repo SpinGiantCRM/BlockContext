@@ -7,10 +7,123 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io::{Read, Write},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
 
+/// Largest JSON form of a stored value or part. No row is stored larger, and
+/// no read inflates a row beyond it.
+pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest total of the parts of one entry, as stored.
+pub const MAX_PARTS_BYTES: usize = 32 * 1024 * 1024;
+/// Largest total JSON form of the parts one read inflates.
+pub const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+/// Values whose JSON form is at least this long are stored deflated.
+const DEFLATE_FROM: usize = 64 * 1024;
+/// Parts whose JSON form is at least this long are stored deflated. Parts
+/// are only ever read by this version, and an entry has many small ones.
+const PART_DEFLATE_FROM: usize = 1024;
+/// Prefix of a deflated row. Such rows are BLOBs; plain JSON rows stay TEXT,
+/// so rows written by earlier versions read unchanged, and earlier versions
+/// treat deflated rows as misses.
+const DEFLATED: &[u8] = b"BCZ1";
+
+fn too_large() -> AppError {
+    AppError::new(
+        "RESPONSE_TOO_LARGE",
+        "The normalized snapshot exceeded its storage limit.",
+    )
+}
+fn invalid(_: impl std::error::Error) -> AppError {
+    AppError::new("CACHE_INVALID", "Invalid snapshot.")
+}
+fn unreadable_part() -> AppError {
+    AppError::new("CACHE_INVALID", "The cached snapshot could not be read.")
+}
+/// The stored forms of an entry's parts, within `limit` bytes in all.
+fn encode_parts(
+    parts: Vec<(String, Value)>,
+    limit: usize,
+) -> Result<Vec<(String, rusqlite::types::Value)>> {
+    let mut total = 0;
+    parts
+        .into_iter()
+        .map(|(name, value)| {
+            let row = encode_row(&value, PART_DEFLATE_FROM)?;
+            total += row_len(&row);
+            if total > limit {
+                return Err(too_large());
+            }
+            Ok((name, row))
+        })
+        .collect()
+}
+
+/// The stored form of a cached value: its JSON as TEXT, or deflated as a
+/// BLOB from `deflate_from` bytes on when that is smaller.
+fn encode_row(value: &Value, deflate_from: usize) -> Result<rusqlite::types::Value> {
+    let json = serde_json::to_string(value).map_err(invalid)?;
+    if json.len() > MAX_VALUE_BYTES {
+        return Err(too_large());
+    }
+    if json.len() >= deflate_from {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(DEFLATED.to_vec(), flate2::Compression::new(6));
+        encoder.write_all(json.as_bytes()).map_err(invalid)?;
+        let deflated = encoder.finish().map_err(invalid)?;
+        if deflated.len() < json.len() {
+            return Ok(rusqlite::types::Value::Blob(deflated));
+        }
+    }
+    Ok(rusqlite::types::Value::Text(json))
+}
+
+fn row_len(row: &rusqlite::types::Value) -> usize {
+    match row {
+        rusqlite::types::Value::Text(s) => s.len(),
+        rusqlite::types::Value::Blob(b) => b.len(),
+        _ => 0,
+    }
+}
+
+/// The cached value of a stored row; unreadable rows are misses.
+fn decode_row(row: &rusqlite::types::Value) -> Option<Value> {
+    serde_json::from_slice(&inflate_row(row)?).ok()
+}
+/// The JSON form of a stored row, inflated within [`MAX_VALUE_BYTES`].
+fn inflate_row(row: &rusqlite::types::Value) -> Option<std::borrow::Cow<'_, [u8]>> {
+    match row {
+        rusqlite::types::Value::Text(s) => Some(s.as_bytes().into()),
+        rusqlite::types::Value::Blob(b) => {
+            let deflated = b.strip_prefix(DEFLATED)?;
+            let mut json = Vec::new();
+            flate2::read::DeflateDecoder::new(deflated)
+                .take(MAX_VALUE_BYTES as u64 + 1)
+                .read_to_end(&mut json)
+                .ok()?;
+            (json.len() <= MAX_VALUE_BYTES).then_some(json.into())
+        }
+        _ => None,
+    }
+}
+
+/// A value to cache with its parts: named values stored beside it and read
+/// individually, such as the sections of a profile snapshot, so a read loads
+/// only the parts it needs. Parts belong to the entry's retrieval time and
+/// are replaced and evicted with the entry.
+pub struct Entry {
+    pub value: Value,
+    pub parts: Vec<(String, Value)>,
+}
+impl From<Value> for Entry {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            parts: vec![],
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Cached {
     pub value: Value,
@@ -31,6 +144,59 @@ fn db_error(_: rusqlite::Error) -> AppError {
         "CACHE_UNAVAILABLE",
         "The private snapshot store is unavailable.",
     )
+}
+fn remove_orphan_parts(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM cache_parts WHERE key NOT IN (SELECT key FROM cache)",
+        [],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+/// Stores an entry: its value, and its parts beside those of the entry it
+/// replaces, which a reader that loaded that entry may still be reading.
+/// Parts of older entries are removed.
+fn write_entry(
+    db: &mut Connection,
+    key: &str,
+    value: &rusqlite::types::Value,
+    parts: &[(String, rusqlite::types::Value)],
+    fetched_at: i64,
+    max_age: i64,
+) -> Result<usize> {
+    let tx = db.transaction().map_err(db_error)?;
+    let previous: Option<i64> = tx
+        .query_row("SELECT fetched_at FROM cache WHERE key=?", [key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db_error)?;
+    // A replacement retrieved at the same time replaces its parts too.
+    let kept = previous.filter(|t| *t != fetched_at).unwrap_or(fetched_at);
+    tx.execute(
+        "DELETE FROM cache_parts WHERE key=? AND (fetched_at=? OR fetched_at<>?)",
+        params![key, fetched_at, kept],
+    )
+    .map_err(db_error)?;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT OR REPLACE INTO cache_parts(key,fetched_at,part,value) VALUES(?,?,?,?)",
+            )
+            .map_err(db_error)?;
+        for (part, value) in parts {
+            insert
+                .execute(params![key, fetched_at, part, value])
+                .map_err(db_error)?;
+        }
+    }
+    tx.execute("INSERT INTO cache(key,value,fetched_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,fetched_at=excluded.fetched_at,expires_at=excluded.expires_at",params![key,value,fetched_at,fetched_at+max_age]).map_err(db_error)?;
+    let removed = tx.execute("DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY fetched_at DESC,key LIMIT -1 OFFSET 512)",[]).map_err(db_error)?;
+    if removed > 0 {
+        remove_orphan_parts(&tx)?;
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(removed)
 }
 impl Cache {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
@@ -56,7 +222,9 @@ impl Cache {
             ));
         }
         let db = Connection::open(path).map_err(db_error)?;
-        db.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS snapshot_checks(key TEXT PRIMARY KEY,checked_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,value TEXT NOT NULL,fetched_at INTEGER NOT NULL,expires_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS deferred_poll_checks(owner TEXT NOT NULL,profile TEXT NOT NULL,id TEXT NOT NULL,target TEXT NOT NULL,cadence TEXT NOT NULL,created_at INTEGER NOT NULL,next_due INTEGER NOT NULL,last_evaluated INTEGER,last_due INTEGER,PRIMARY KEY(owner,profile,id));").map_err(db_error)?;
+        db.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS snapshot_checks(key TEXT PRIMARY KEY,checked_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,value TEXT NOT NULL,fetched_at INTEGER NOT NULL,expires_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS deferred_poll_checks(owner TEXT NOT NULL,profile TEXT NOT NULL,id TEXT NOT NULL,target TEXT NOT NULL,cadence TEXT NOT NULL,created_at INTEGER NOT NULL,next_due INTEGER NOT NULL,last_evaluated INTEGER,last_due INTEGER,PRIMARY KEY(owner,profile,id)); CREATE TABLE IF NOT EXISTS cache_parts(key TEXT NOT NULL,fetched_at INTEGER NOT NULL,part TEXT NOT NULL,value NOT NULL,PRIMARY KEY(key,fetched_at,part));").map_err(db_error)?;
+        // Earlier versions evict entries without their parts.
+        remove_orphan_parts(&db)?;
         #[cfg(unix)]
         if path != Path::new(":memory:") {
             use std::os::unix::fs::PermissionsExt;
@@ -84,7 +252,7 @@ impl Cache {
         let db = self.db.lock().ok()?;
         drop(wait);
         let read = self.diagnostics.get().map(|d| d.span("sqlite_read"));
-        let row: Option<(String, i64)> = db
+        let row: Option<(rusqlite::types::Value, i64)> = db
             .query_row(
                 "SELECT value,fetched_at FROM cache WHERE key=?",
                 [key],
@@ -95,18 +263,75 @@ impl Cache {
         drop(read);
         let (s, t) = row?;
         if let Some(d) = self.diagnostics.get() {
-            d.count("cache_read_bytes", s.len() as u64);
+            d.count("cache_read_bytes", row_len(&s) as u64);
         }
         let _json = self.diagnostics.get().map(|d| d.span("cache_json_parse"));
         if self.time() < t || self.time() - t >= max_age {
             return None;
         }
         Some(Cached {
-            value: serde_json::from_str(&s).ok()?,
+            value: decode_row(&s)?,
             fetched_at: t,
             cache: "stale",
             warning: None,
         })
+    }
+    /// Parts of the entry for `key` retrieved at `fetched_at`, in name order:
+    /// each selector names one part, or every part whose name starts with it
+    /// when it ends in `/`. Absent parts are left out. The selectors are read
+    /// together, so they see one stored state; an entry's parts stay readable
+    /// until the entry after its replacement is stored.
+    pub fn parts(
+        &self,
+        key: &str,
+        fetched_at: i64,
+        selectors: &[String],
+    ) -> Result<Vec<(String, Value)>> {
+        let _span = self.diagnostics.get().map(|d| d.span("cache_read"));
+        let wait = self.diagnostics.get().map(|d| d.span("cache_lock_wait"));
+        let db = self.db.lock().map_err(|_| unreadable_part())?;
+        drop(wait);
+        let read = self.diagnostics.get().map(|d| d.span("sqlite_read"));
+        let mut rows: Vec<(String, rusqlite::types::Value)> = vec![];
+        for selector in selectors {
+            let mut query = if selector.ends_with('/') {
+                db.prepare_cached("SELECT part,value FROM cache_parts WHERE key=?1 AND fetched_at=?2 AND part>=?3 AND part<?3||char(1114111) ORDER BY part")
+            } else {
+                db.prepare_cached("SELECT part,value FROM cache_parts WHERE key=?1 AND fetched_at=?2 AND part=?3")
+            }
+            .map_err(db_error)?;
+            let found = query
+                .query_map(params![key, fetched_at, selector], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(db_error)?;
+            for row in found {
+                rows.push(row.map_err(db_error)?);
+            }
+        }
+        drop(db);
+        drop(read);
+        if let Some(d) = self.diagnostics.get() {
+            d.count(
+                "cache_read_bytes",
+                rows.iter().map(|(_, v)| row_len(v)).sum::<usize>() as u64,
+            );
+        }
+        let _json = self.diagnostics.get().map(|d| d.span("cache_json_parse"));
+        let mut inflated = 0;
+        rows.into_iter()
+            .map(|(name, row)| {
+                let json = inflate_row(&row).ok_or_else(unreadable_part)?;
+                inflated += json.len();
+                if inflated > MAX_READ_BYTES {
+                    return Err(unreadable_part());
+                }
+                Ok((
+                    name,
+                    serde_json::from_slice(&json).map_err(|_| unreadable_part())?,
+                ))
+            })
+            .collect()
     }
     pub async fn get<F>(
         self: &Arc<Self>,
@@ -119,12 +344,31 @@ impl Cache {
     where
         F: std::future::Future<Output = Result<Value>> + Send + 'static,
     {
+        let load = async move { load.await.map(Entry::from) };
+        self.get_entry(key, fresh, max_age, load, use_snapshot_time)
+            .await
+    }
+    /// [`Cache::get`] for a value loaded with parts.
+    pub async fn get_entry<F>(
+        self: &Arc<Self>,
+        key: String,
+        fresh: i64,
+        max_age: i64,
+        load: F,
+        use_snapshot_time: bool,
+    ) -> Result<Cached>
+    where
+        F: std::future::Future<Output = Result<Entry>> + Send + 'static,
+    {
         let time = self.time();
         {
             let db = self.db.lock().unwrap();
             let removed = db
                 .execute("DELETE FROM cache WHERE expires_at<=?", [time])
                 .map_err(db_error)?;
+            if removed > 0 {
+                remove_orphan_parts(&db)?;
+            }
             if let Some(d) = self.diagnostics.get() {
                 d.count("cache_expired_removed", removed as u64);
             }
@@ -162,19 +406,104 @@ impl Cache {
                 }
                 let this = self.clone();
                 let k = key.clone();
-                let future=async move {
-    let result=async {let value=load.await?;let fetched_at=if use_snapshot_time{let retrieved=value.get("retrievedAt").and_then(Value::as_i64).ok_or_else(||AppError::new("SNAPSHOT_EXPIRED","Missing snapshot time."))?;value.get("updatedAt").and_then(Value::as_i64).map(|t|t.min(retrieved)).unwrap_or(retrieved)}else{this.time()};
-     if fetched_at>this.time()||this.time()-fetched_at>=max_age{return Err(AppError::retry("SNAPSHOT_EXPIRED","The snapshot expired while being prepared.",15))}
-     let _write_span=this.diagnostics.get().map(|d|d.span("cache_write"));
-     let json_span=this.diagnostics.get().map(|d|d.span("cache_json_serialize"));
-     let s=serde_json::to_string(&value).map_err(|_|AppError::new("CACHE_INVALID","Invalid snapshot."))?;if s.len()>8*1024*1024{return Err(AppError::new("RESPONSE_TOO_LARGE","The normalized snapshot exceeded its storage limit."))}
-     drop(json_span);if let Some(d)=this.diagnostics.get(){d.count("cache_write_bytes",s.len() as u64);}
-     {let wait=this.diagnostics.get().map(|d|d.span("cache_lock_wait"));let db=this.db.lock().unwrap();drop(wait);let _sql=this.diagnostics.get().map(|d|d.span("sqlite_write"));db.execute("INSERT INTO cache(key,value,fetched_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,fetched_at=excluded.fetched_at,expires_at=excluded.expires_at",params![k,s,fetched_at,fetched_at+max_age]).map_err(db_error)?;let removed=db.execute("DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY fetched_at DESC,key LIMIT -1 OFFSET 512)",[]).map_err(db_error)?;if let Some(d)=this.diagnostics.get(){d.count("cache_capacity_removed",removed as u64);}}
-     this.failures.lock().unwrap().remove(&k);Ok(Cached{value,fetched_at,cache:"miss",warning:None})
-    }.await;
-    let result=match result{Ok(v)=>Ok(v),Err(e)=>{let mut failures=this.failures.lock().unwrap();failures.insert(k.clone(),(this.time()+(e.retry_after_seconds.unwrap_or(0)*1000).clamp(15000,300000) as i64,e.clone()));if failures.len()>512&& let Some(key)=failures.keys().next().cloned(){failures.remove(&key);}drop(failures);this.fallback(existing,e,max_age)}};
-    this.flights.lock().unwrap().remove(&k);result
-   }.boxed().shared();
+                let future = async move {
+                    let result = async {
+                        let Entry { value, parts } = load.await?;
+                        let fetched_at = if use_snapshot_time {
+                            let retrieved = value
+                                .get("retrievedAt")
+                                .and_then(Value::as_i64)
+                                .ok_or_else(|| {
+                                    AppError::new("SNAPSHOT_EXPIRED", "Missing snapshot time.")
+                                })?;
+                            value
+                                .get("updatedAt")
+                                .and_then(Value::as_i64)
+                                .map(|t| t.min(retrieved))
+                                .unwrap_or(retrieved)
+                        } else {
+                            this.time()
+                        };
+                        if fetched_at > this.time() || this.time() - fetched_at >= max_age {
+                            return Err(AppError::retry(
+                                "SNAPSHOT_EXPIRED",
+                                "The snapshot expired while being prepared.",
+                                15,
+                            ));
+                        }
+                        // Encoding and writing a large entry takes a while: keep it off the
+                        // async workers.
+                        let (store, key) = (this.clone(), k.clone());
+                        let value = tokio::task::spawn_blocking(move || -> Result<Value> {
+                            let _write_span =
+                                store.diagnostics.get().map(|d| d.span("cache_write"));
+                            let json_span = store
+                                .diagnostics
+                                .get()
+                                .map(|d| d.span("cache_json_serialize"));
+                            let s = encode_row(&value, DEFLATE_FROM)?;
+                            let parts = encode_parts(parts, MAX_PARTS_BYTES)?;
+                            drop(json_span);
+                            if let Some(d) = store.diagnostics.get() {
+                                d.count(
+                                    "cache_write_bytes",
+                                    (row_len(&s)
+                                        + parts.iter().map(|(_, p)| row_len(p)).sum::<usize>())
+                                        as u64,
+                                );
+                            }
+                            let wait = store.diagnostics.get().map(|d| d.span("cache_lock_wait"));
+                            let mut db = store.db.lock().unwrap();
+                            drop(wait);
+                            let _sql = store.diagnostics.get().map(|d| d.span("sqlite_write"));
+                            let removed =
+                                write_entry(&mut db, &key, &s, &parts, fetched_at, max_age)?;
+                            if let Some(d) = store.diagnostics.get() {
+                                d.count("cache_capacity_removed", removed as u64);
+                            }
+                            Ok(value)
+                        })
+                        .await
+                        .map_err(|_| {
+                            AppError::new("INTERNAL_ERROR", "The snapshot could not be stored.")
+                        })??;
+                        this.failures.lock().unwrap().remove(&k);
+                        Ok(Cached {
+                            value,
+                            fetched_at,
+                            cache: "miss",
+                            warning: None,
+                        })
+                    }
+                    .await;
+                    let result = match result {
+                        Ok(v) => Ok(v),
+                        Err(e) => {
+                            let mut failures = this.failures.lock().unwrap();
+                            failures.insert(
+                                k.clone(),
+                                (
+                                    this.time()
+                                        + (e.retry_after_seconds.unwrap_or(0) * 1000)
+                                            .clamp(15000, 300000)
+                                            as i64,
+                                    e.clone(),
+                                ),
+                            );
+                            if failures.len() > 512
+                                && let Some(key) = failures.keys().next().cloned()
+                            {
+                                failures.remove(&key);
+                            }
+                            drop(failures);
+                            this.fallback(existing, e, max_age)
+                        }
+                    };
+                    this.flights.lock().unwrap().remove(&k);
+                    result
+                }
+                .boxed()
+                .shared();
                 flights.insert(key.clone(), future.clone());
                 future
             }
@@ -210,6 +539,21 @@ impl Cache {
     where
         F: std::future::Future<Output = Result<Value>> + Send + 'static,
     {
+        let load = async move { load.await.map(Entry::from) };
+        self.snapshot_entry(key, fresh, max_age, load, mode).await
+    }
+    /// [`Cache::snapshot`] for a value loaded with parts.
+    pub async fn snapshot_entry<F>(
+        self: &Arc<Self>,
+        key: String,
+        fresh: i64,
+        max_age: i64,
+        load: F,
+        mode: &str,
+    ) -> Result<Cached>
+    where
+        F: std::future::Future<Output = Result<Entry>> + Send + 'static,
+    {
         if mode == "cached" {
             if let Some(mut c) = self.peek(&key, max_age) {
                 c.cache = if self.time() - c.fetched_at < fresh {
@@ -239,7 +583,9 @@ impl Cache {
                 ));
             }
         }
-        let c = self.get(key.clone(), fresh, max_age, load, true).await?;
+        let c = self
+            .get_entry(key.clone(), fresh, max_age, load, true)
+            .await?;
         let db = self.db.lock().unwrap();
         db.execute("INSERT INTO snapshot_checks(key,checked_at) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET checked_at=excluded.checked_at",params![key,self.time()]).map_err(db_error)?;
         db.execute("DELETE FROM snapshot_checks WHERE key IN (SELECT key FROM snapshot_checks ORDER BY checked_at DESC LIMIT -1 OFFSET 2048)",[]).map_err(db_error)?;
@@ -431,5 +777,40 @@ pub fn next_check(c: &Value, t: i64) -> Result<i64> {
             Ok(if today > t { today } else { today + 86400000 })
         }
         _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_stay_within_their_bounds() {
+        let part = |n: usize| (format!("p{n}"), json!("x".repeat(4096)));
+        // Parts deflate when that is smaller; an entry's parts are bounded
+        // in all, as stored.
+        let parts = encode_parts((0..4).map(part).collect(), 1 << 20).unwrap();
+        let stored = parts.iter().map(|(_, row)| row_len(row)).sum::<usize>();
+        assert!(stored < 4096, "{stored}");
+        assert_eq!(
+            encode_parts((0..4).map(part).collect(), stored - 1)
+                .unwrap_err()
+                .code,
+            "RESPONSE_TOO_LARGE"
+        );
+        let noise = json!("0123456789");
+        assert!(matches!(
+            encode_row(&noise, 1).unwrap(),
+            rusqlite::types::Value::Text(_)
+        ));
+        // A row that would inflate beyond the bound of one is unreadable.
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(DEFLATED.to_vec(), flate2::Compression::new(6));
+        encoder.write_all(b"\"").unwrap();
+        encoder.write_all(&vec![b'x'; MAX_VALUE_BYTES]).unwrap();
+        encoder.write_all(b"\"").unwrap();
+        let bomb = rusqlite::types::Value::Blob(encoder.finish().unwrap());
+        assert!(row_len(&bomb) < 64 * 1024);
+        assert!(decode_row(&bomb).is_none());
     }
 }

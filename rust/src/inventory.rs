@@ -1,9 +1,10 @@
 use crate::{
-    factual::map_fields,
+    factual::FieldMap,
     progression::{MISC, pet_progress},
     types::*,
 };
 use base64::Engine;
+use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +14,18 @@ use std::{
 };
 static KNOWN: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../fixtures/domain/known-accessories.json")).unwrap()
+});
+static FOOTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:a )?(COMMON|UNCOMMON|RARE|EPIC|LEGENDARY|MYTHIC|DIVINE|SPECIAL|VERY SPECIAL) (?:DUNGEON )?([A-Z ]{1,32})(?: a)?$").unwrap()
+});
+static STAT_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z ]{1,40}): ([+-]?[\d,]+(?:\.\d+)?)(%?)(?: |$)").unwrap()
+});
+static UNLISTED_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("(?i)(uuid|owner|donator|originator|history|timestamp|secret|token|email)").unwrap()
+});
+static STORED_WEAPON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Stored Weapon: ([A-Za-z][A-Za-z '-]{0,95}?)(?: ([✪★]{1,15}))?$").unwrap()
 });
 fn mp(rarity: &str) -> Option<f64> {
     match rarity {
@@ -171,6 +184,12 @@ pub const SCROLLS: &[&str] = &[
 ];
 pub const BLADES: &[&str] = &["HYPERION", "SCYLLA", "ASTRAEA", "VALKYRIE", "NECRON_BLADE"];
 pub fn backpacks(value: &Value, present: bool) -> Value {
+    let mut out = backpacks_compact(value, present);
+    expand_items(&mut out["items"]);
+    out
+}
+/// [`backpacks`] with compact items.
+pub fn backpacks_compact(value: &Value, present: bool) -> Value {
     let missing = |warning: &str| json!({"status":"unavailable","items":null,"containers":null,"warnings":[warning]});
     if !present || value.is_null() {
         return missing(
@@ -202,7 +221,7 @@ pub fn backpacks(value: &Value, present: bool) -> Value {
     }
     let (mut items, mut containers, mut warnings, mut known) = (vec![], vec![], vec![], 0);
     for (id, v) in entries.iter() {
-        let decoded = decode(v).ok().filter(Value::is_array);
+        let decoded = decode_compact(v).ok().filter(Value::is_array);
         containers.push(json!({"containerId":id,"status":if decoded.is_some(){"available"}else{"unavailable"},"itemCount":decoded.as_ref().and_then(Value::as_array).map(Vec::len)}));
         if let Some(a) = decoded {
             known += 1;
@@ -220,6 +239,12 @@ pub fn backpacks(value: &Value, present: bool) -> Value {
     json!({"status":if known==entries.len(){"available"}else if known>0{"partial"}else{"unavailable"},"items":if known>0{json!(items)}else{Value::Null},"containers":containers,"warnings":warnings})
 }
 pub fn loadouts(v: &Value, present: bool, kind: &str) -> Value {
+    let mut out = loadouts_compact(v, present, kind);
+    expand_items(&mut out["items"]);
+    out
+}
+/// [`loadouts`] with compact items.
+pub fn loadouts_compact(v: &Value, present: bool, kind: &str) -> Value {
     let fail = |reason: &str| json!({"status":"unavailable","items":null,"sets":null,"reasonCode":reason,"warnings":[format!("{kind} loadouts: {reason}. Missing contents do not mean empty storage.")]});
     if !present {
         return fail("not_exposed");
@@ -272,7 +297,7 @@ pub fn loadouts(v: &Value, present: bool, kind: &str) -> Value {
     }
     let (mut items, mut unknown) = (vec![], HashMap::<String, Vec<&str>>::new());
     for (id, piece, v) in tasks {
-        match decode(&v).ok().filter(|v| {
+        match decode_compact(&v).ok().filter(|v| {
             v.as_array().is_some_and(|a| {
                 a.len() <= 1
                     && a.iter()
@@ -299,135 +324,141 @@ pub fn loadouts(v: &Value, present: bool, kind: &str) -> Value {
     };
     json!({"status":status,"items":if status=="unavailable"{Value::Null}else{json!(items)},"sets":entries.iter().map(|(id,_)|{let count=items.iter().filter(|i|i["setId"]==*id).count();json!({"setId":id,"status":if invalid.contains(id){"partial"}else{"available"},"itemCount":if invalid.contains(id){None}else{Some(count)},"knownItemCount":count,"unknownPieces":unknown.get(id).cloned().unwrap_or_default(),"equipped":n(&v["equipped_set"])==id.parse::<f64>().ok()})}).collect::<Vec<_>>(),"reasonCode":if invalid.is_empty(){Value::Null}else{json!("decode_or_invalid_api_value")},"warnings":if invalid.is_empty(){vec![]}else{vec![format!("{kind} loadouts contain unreadable pieces; complete item counts are unknown.")]}})
 }
-pub fn extra_storage(m: &Value, known: &[(String, Value)]) -> Value {
-    fn record(
-        path: &str,
-        items: &Value,
-        status: &str,
-        reason: Value,
-        containers: &mut Vec<Value>,
-        records: &mut Vec<Value>,
-    ) {
-        let view = re("backpack_icons|loadout", path);
-        let scope = if path.starts_with("shared_inventory.") {
-            "shared_profile"
+/// A container of the storage ledger: its location path and items, `None`
+/// when they are unknown, with the reason they are.
+pub struct StorageContainer<'a> {
+    pub path: String,
+    pub items: Option<Vec<&'a Value>>,
+    pub reason: Value,
+}
+impl<'a> StorageContainer<'a> {
+    /// A container that sections also decode, unknown when it is not exposed
+    /// or could not be decoded.
+    pub fn known(path: String, items: Option<Vec<&'a Value>>) -> Self {
+        let reason = if items.is_none() {
+            json!("not_exposed_or_decode_failed")
         } else {
-            "member"
+            Value::Null
         };
-        let realm = if path.starts_with("rift.") {
-            "rift"
-        } else {
-            "overworld"
-        };
-        containers.push(json!({"id":path,"scope":scope,"realm":realm,"viewOnly":view,"status":status,"reasonCode":reason,"returned":items.as_array().map(Vec::len).unwrap_or(0)}));
-        records.extend(arr(items).into_iter().map(|i| {
-            merge(
-                i,
-                json!({"location":path,"scope":scope,"realm":realm,"viewOnly":view}),
-            )
-        }));
+        Self {
+            path,
+            items,
+            reason,
+        }
     }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Bounded recursive projection shares its limits and output accumulators"
-    )]
+}
+/// Scope, realm and view status of a storage location.
+fn placement(path: &str) -> (&'static str, &'static str, bool) {
+    let scope = if path.starts_with("shared_inventory.") {
+        "shared_profile"
+    } else {
+        "member"
+    };
+    let realm = if path.starts_with("rift.") {
+        "rift"
+    } else {
+        "overworld"
+    };
+    (scope, realm, re("backpack_icons|loadout", path))
+}
+/// The storage record of an item found at `path`.
+pub fn storage_record(item: Value, path: &str) -> Value {
+    let (scope, realm, view) = placement(path);
+    merge(
+        item,
+        json!({"location":path,"scope":scope,"realm":realm,"viewOnly":view}),
+    )
+}
+/// Encoded containers under the member's storage roots other than the
+/// `known` paths, as `(path, items, reasonCode)` with compact items, `null`
+/// when unknown, and whether the bounded scan stopped early.
+pub fn scan_storage(m: &Value, known: &[&str]) -> (Vec<(String, Value, Value)>, bool) {
     fn visit(
         v: &Value,
         path: &str,
         depth: usize,
-        known: &[(String, Value)],
-        scanned: &mut usize,
+        known: &[&str],
         truncated: &mut bool,
-        containers: &mut Vec<Value>,
-        records: &mut Vec<Value>,
+        found: &mut Vec<(String, Value, Value)>,
     ) {
-        if depth > 12 || *scanned >= 64 {
+        if depth > 12 || found.len() >= 64 {
             *truncated = true;
             return;
         }
         if v["data"].is_string() {
-            if known.iter().any(|(k, _)| k == path) {
+            if known.contains(&path) {
                 return;
             }
-            *scanned += 1;
-            match decode(v) {
-                Ok(items) => record(
-                    path,
-                    &items,
-                    if items.is_null() { "unknown" } else { "known" },
-                    if items.is_null() {
+            found.push(match decode_compact(v) {
+                Ok(items) => {
+                    let reason = if items.is_null() {
                         json!("not_exposed")
                     } else {
                         Value::Null
-                    },
-                    containers,
-                    records,
-                ),
-                Err(_) => record(
-                    path,
-                    &Value::Null,
-                    "unknown",
+                    };
+                    (path.to_owned(), items, reason)
+                }
+                Err(_) => (
+                    path.to_owned(),
+                    Value::Null,
                     json!("invalid_or_unreadable_encoding"),
-                    containers,
-                    records,
                 ),
-            }
+            });
             return;
         }
-        for (k, v) in obj(v) {
-            if re("^[A-Za-z0-9_:.-]{1,96}$", &k) {
+        for (k, v) in v.as_object().into_iter().flatten() {
+            if re("^[A-Za-z0-9_:.-]{1,96}$", k) {
                 visit(
-                    &v,
+                    v,
                     &format!("{path}.{k}"),
                     depth + 1,
                     known,
-                    scanned,
                     truncated,
-                    containers,
-                    records,
+                    found,
                 )
             }
         }
     }
-    let (mut containers, mut records, mut scanned, mut truncated) = (vec![], vec![], 0, false);
-    for (path, items) in known {
-        record(
-            path,
-            items,
-            if items.is_null() { "unknown" } else { "known" },
-            if items.is_null() {
-                json!("not_exposed_or_decode_failed")
-            } else {
-                Value::Null
-            },
-            &mut containers,
-            &mut records,
-        )
-    }
+    let (mut found, mut truncated) = (vec![], false);
     for root in ["inventory", "shared_inventory", "rift", "foraging"] {
-        visit(
-            &m[root],
-            root,
-            0,
-            known,
-            &mut scanned,
-            &mut truncated,
-            &mut containers,
-            &mut records,
-        )
+        visit(&m[root], root, 0, known, &mut truncated, &mut found)
     }
-    let mut instances: Vec<(String, Vec<&Value>)> = vec![];
-    for item in &records {
-        if let Some(id) = item["instanceId"].as_str() {
-            if let Some((_, a)) = instances.iter_mut().find(|(k, _)| k == id) {
-                a.push(item)
-            } else {
-                instances.push((id.into(), vec![item]))
+    (found, truncated)
+}
+/// The storage ledger of `containers`, known ones first, with its `items`
+/// left `null`: they are the [`storage_record`]s of every container's items,
+/// in order.
+pub fn storage_ledger(containers: &[StorageContainer], truncated: bool) -> Value {
+    let mut entries = vec![];
+    let mut instances: Vec<(&str, Vec<Value>)> = vec![];
+    let mut index = HashMap::new();
+    let (mut records, mut unidentified) = (0, 0);
+    for c in containers {
+        let (scope, realm, view) = placement(&c.path);
+        let items = c.items.as_deref().unwrap_or(&[]);
+        entries.push(json!({"id":c.path,"scope":scope,"realm":realm,"viewOnly":view,"status":if c.items.is_none(){"unknown"}else{"known"},"reasonCode":c.reason,"returned":items.len()}));
+        records += items.len();
+        for item in items {
+            if item["instanceId"].is_null() {
+                unidentified += 1;
+            }
+            if let Some(id) = item["instanceId"].as_str() {
+                let at = *index.entry(id).or_insert_with(|| {
+                    instances.push((id, vec![]));
+                    instances.len() - 1
+                });
+                instances[at]
+                    .1
+                    .push(json!({"location":c.path,"slot":item["slot"]}));
             }
         }
     }
-    let duplicate=instances.iter().filter(|(_,a)|a.len()>1).map(|(id,a)|json!({"instanceId":id,"locations":a.iter().map(|i|json!({"location":i["location"],"slot":i["slot"]})).collect::<Vec<_>>(),"countedAsOneInstance":true})).collect::<Vec<_>>();
-    json!({"containers":containers,"items":records,"duplicateViews":duplicate,"uniqueIdentifiedInstances":instances.len(),"unidentifiedRecords":records.iter().filter(|i|i["instanceId"].is_null()).count(),"coverage":{"returnedContainers":containers.len(),"returnedItemRecords":records.len(),"truncated":truncated,"completeOwnedEstate":false,"unviewedPlacedOrEmbeddedItemsUnknown":true,"anonymousDuplicatesUnresolved":true},"materialTotals":null,"reasonCode":"totals_unknown_when_location_or_instance_coverage_is_incomplete"})
+    let duplicate = instances
+        .iter()
+        .filter(|(_, at)| at.len() > 1)
+        .map(|(id, at)| json!({"instanceId":id,"locations":at,"countedAsOneInstance":true}))
+        .collect::<Vec<_>>();
+    json!({"containers":entries,"items":null,"duplicateViews":duplicate,"uniqueIdentifiedInstances":instances.len(),"unidentifiedRecords":unidentified,"coverage":{"returnedContainers":containers.len(),"returnedItemRecords":records,"truncated":truncated,"completeOwnedEstate":false,"unviewedPlacedOrEmbeddedItemsUnknown":true,"anonymousDuplicatesUnresolved":true},"materialTotals":null,"reasonCode":"totals_unknown_when_location_or_instance_coverage_is_incomplete"})
 }
 pub fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
@@ -668,6 +699,12 @@ pub fn decode_nbt(data: &str, encoded_limit: usize, expanded_limit: usize) -> Re
     result
 }
 pub fn decode(v: &Value) -> Result<Value> {
+    let mut items = decode_compact(v)?;
+    expand_items(&mut items);
+    Ok(items)
+}
+/// [`decode`] with compact items.
+pub fn decode_compact(v: &Value) -> Result<Value> {
     if !has(v, "data") {
         return Ok(Value::Null);
     }
@@ -677,7 +714,23 @@ pub fn decode(v: &Value) -> Result<Value> {
             "The inventory encoding is invalid or too large.",
         )
     })?;
-    project_items(&decode_nbt(s, 3 * 1024 * 1024, 8 * 1024 * 1024)?)
+    project_items_compact(&decode_nbt(s, 3 * 1024 * 1024, 8 * 1024 * 1024)?)
+}
+/// Expands the compact `structuredAttributes` of an item in place.
+///
+/// Decoded items are kept compact until they are returned: their structured
+/// attributes are a [`FieldMap`] in compact form, which is a small fraction
+/// of the reported one. Every other item field is final.
+pub fn expand_item(item: &mut Value) {
+    if let Some(attributes) = item.get_mut("structuredAttributes") {
+        *attributes = FieldMap::expand(attributes, "item");
+    }
+}
+/// Expands every item of a list in place; see [`expand_item`].
+pub fn expand_items(items: &mut Value) {
+    if let Some(items) = items.as_array_mut() {
+        items.iter_mut().for_each(expand_item);
+    }
 }
 pub fn stored_weapon(lore: &Value) -> Value {
     let reports = arr(lore)
@@ -688,10 +741,7 @@ pub fn stored_weapon(lore: &Value) -> Value {
     if reports.len() != 1 {
         return Value::Null;
     }
-    let regex =
-        regex::Regex::new(r"^Stored Weapon: ([A-Za-z][A-Za-z '-]{0,95}?)(?: ([✪★]{1,15}))?$")
-            .unwrap();
-    let Some(m) = regex.captures(&reports[0]) else {
+    let Some(m) = STORED_WEAPON.captures(&reports[0]) else {
         return Value::Null;
     };
     let name = m.get(1).unwrap().as_str();
@@ -701,6 +751,12 @@ pub fn stored_weapon(lore: &Value) -> Value {
     json!({"status":"partial","displayName":name.trim(),"stars":m.get(2).map(|v|v.as_str().chars().count()),"id":null,"reforge":null,"enchantments":null,"completeWeaponDetails":false,"reasonCode":"tooltip_identity_and_displayed_stars_only"})
 }
 pub fn item_details(extra: &Value, lore: &Value) -> Value {
+    let mut out = details(extra, lore);
+    expand_item(&mut out);
+    out
+}
+/// [`item_details`] with compact structured attributes.
+fn details(extra: &Value, lore: &Value) -> Value {
     let mut out = json!({});
     if extra["uuid"]
         .as_str()
@@ -806,29 +862,38 @@ pub fn item_details(extra: &Value, lore: &Value) -> Value {
             .or(extra["soulbound"].as_bool())
     );
     out["storedWeapon"] = stored_weapon(lore);
-    let mut attrs = extra.clone();
-    if let Some(s) = attrs["petInfo"].as_str() {
-        let value = serde_json::from_str(s).unwrap_or(Value::Null);
-        attrs["petInfo"] = value;
-    }
-    out["structuredAttributes"] = map_fields(&attrs, "attributes", "item", 256);
+    let with_pet;
+    let attrs = match extra["petInfo"].as_str() {
+        Some(pet) => {
+            let mut attrs = extra.clone();
+            attrs["petInfo"] = serde_json::from_str(pet).unwrap_or(Value::Null);
+            with_pet = attrs;
+            &with_pet
+        }
+        None => extra,
+    };
+    out["structuredAttributes"] = FieldMap::walk(attrs, "attributes", 256).compact();
     out["receivedAttributeKeys"] = json!(
-        obj(&attrs)
-            .keys()
-            .filter(|k| !re(
-                "(?i)(uuid|owner|donator|originator|history|timestamp|secret|token|email)",
-                k
-            ))
+        attrs
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+            .filter(|k| !UNLISTED_KEY.is_match(k))
             .take(128)
             .collect::<Vec<_>>()
     );
-    let r = regex::Regex::new(r"^([A-Za-z ]{1,40}): ([+-]?[\d,]+(?:\.\d+)?)(%?)(?: |$)").unwrap();
-    out["displayedStats"]=lore.as_array().map(|a|json!(a.iter().filter_map(|v|{let line=text(v,256)?;let m=r.captures(&line)?;Some(json!({"label":m.get(1)?.as_str(),"value":m.get(2)?.as_str().replace(',',"").parse::<f64>().ok()?,"unit":if m.get(3)?.as_str()=="%"{"%"}else{"stat"},"valueKind":"primary_displayed_item_stat"}))}).collect::<Vec<_>>())).unwrap_or(Value::Null);
+    out["displayedStats"]=lore.as_array().map(|a|json!(a.iter().filter_map(|v|{let line=text(v,256)?;let m=STAT_LINE.captures(&line)?;Some(json!({"label":m.get(1)?.as_str(),"value":m.get(2)?.as_str().replace(',',"").parse::<f64>().ok()?,"unit":if m.get(3)?.as_str()=="%"{"%"}else{"stat"},"valueKind":"primary_displayed_item_stat"}))}).collect::<Vec<_>>())).unwrap_or(Value::Null);
     out["detailCoverage"] =
         json!({"complete":false,"rawLoreExposed":false,"unknownAbsentUpgrades":true});
     out
 }
 pub fn project_items(v: &Value) -> Result<Value> {
+    let mut items = project_items_compact(v)?;
+    expand_items(&mut items);
+    Ok(items)
+}
+/// [`project_items`] with compact items.
+pub fn project_items_compact(v: &Value) -> Result<Value> {
     let a = v["i"]
         .as_array()
         .filter(|a| a.len() <= 4096)
@@ -838,15 +903,35 @@ pub fn project_items(v: &Value) -> Result<Value> {
                 "The decoded inventory has an invalid slot list.",
             )
         })?;
-    let r=regex::Regex::new(r"^(?:a )?(COMMON|UNCOMMON|RARE|EPIC|LEGENDARY|MYTHIC|DIVINE|SPECIAL|VERY SPECIAL) (?:DUNGEON )?([A-Z ]{1,32})(?: a)?$").unwrap();
-    Ok(json!(a.iter().enumerate().filter(|(_,v)|!obj(v).is_empty()&&n(&v["Count"])!=Some(0.)).map(|(slot,v)|{let extra=at(v,"tag.ExtraAttributes");let lore=at(v,"tag.display.Lore");let footer=arr(lore).last().and_then(|v|text(v,96));let parsed=footer.as_ref().and_then(|s|r.captures(s));merge(json!({"slot":slot,"id":text(&extra["id"],96),"name":text(at(v,"tag.display.Name"),96),"count":n(&v["Count"]),"reforge":text(&extra["modifier"],96),"enchantments":numeric_map(&extra["enchantments"],128),"rarityUpgrade":n(&extra["rarity_upgrades"]),"dungeonUpgradeLevel":n(&extra["upgrade_level"]).or(n(&extra["dungeon_item_level"])),"rarity":parsed.as_ref().and_then(|c|c.get(1)).map(|m|m.as_str()),"loreCategory":parsed.as_ref().and_then(|c|c.get(2)).map(|m|m.as_str().trim())}),item_details(extra,lore))}).collect::<Vec<_>>()))
+    let r = &*FOOTER;
+    Ok(json!(a.iter().enumerate().filter(|(_,v)|v.as_object().is_some_and(|o|!o.is_empty())&&n(&v["Count"])!=Some(0.)).map(|(slot,v)|{let extra=at(v,"tag.ExtraAttributes");let lore=at(v,"tag.display.Lore");let footer=arr(lore).last().and_then(|v|text(v,96));let parsed=footer.as_ref().and_then(|s|r.captures(s));merge(json!({"slot":slot,"id":text(&extra["id"],96),"name":text(at(v,"tag.display.Name"),96),"count":n(&v["Count"]),"reforge":text(&extra["modifier"],96),"enchantments":numeric_map(&extra["enchantments"],128),"rarityUpgrade":n(&extra["rarity_upgrades"]),"dungeonUpgradeLevel":n(&extra["upgrade_level"]).or(n(&extra["dungeon_item_level"])),"rarity":parsed.as_ref().and_then(|c|c.get(1)).map(|m|m.as_str()),"loreCategory":parsed.as_ref().and_then(|c|c.get(2)).map(|m|m.as_str().trim())}),details(extra,lore))}).collect::<Vec<_>>()))
 }
 pub fn describe(items: &Value, catalog: &Value) -> Value {
-    items.as_array().map(|a|json!(a.iter().map(|item|{let def=&catalog["items"][item["id"].as_str().unwrap_or("")];let category=text(&def["category"],96);merge(item.clone(),json!({"category":category.clone().map(|s|json!(s)).unwrap_or_else(||item["loreCategory"].clone()),"categorySource":if category.is_some(){json!("hypixel_item_catalog")}else if !item["loreCategory"].is_null(){json!("inventory_footer")}else{Value::Null},"catalogTier":text(&def["tier"],96),"officialDefinition":if obj(def).is_empty(){Value::Null}else{def.clone()},"requirements":def["requirements"],"baseStats":def["stats"],"npcSellPrice":def["npcSellPrice"],"canAuction":def["can_auction"].as_bool(),"canTrade":def["can_trade"].as_bool(),"raritySource":if item["rarity"].is_null(){Value::Null}else{json!("inventory_footer")}}))}).collect::<Vec<_>>())).unwrap_or(Value::Null)
+    items
+        .as_array()
+        .map(|a| {
+            json!(
+                a.iter()
+                    .map(|item| describe_item(item.clone(), catalog))
+                    .collect::<Vec<_>>()
+            )
+        })
+        .unwrap_or(Value::Null)
+}
+/// A decoded `item` with its item catalog definition.
+pub fn describe_item(item: Value, catalog: &Value) -> Value {
+    {
+        let def = &catalog["items"][item["id"].as_str().unwrap_or("")];
+        let category = text(&def["category"], 96);
+        let extra = json!({"category":category.clone().map(|s|json!(s)).unwrap_or_else(||item["loreCategory"].clone()),"categorySource":if category.is_some(){json!("hypixel_item_catalog")}else if !item["loreCategory"].is_null(){json!("inventory_footer")}else{Value::Null},"catalogTier":text(&def["tier"],96),"officialDefinition":if obj(def).is_empty(){Value::Null}else{def.clone()},"requirements":def["requirements"],"baseStats":def["stats"],"npcSellPrice":def["npcSellPrice"],"canAuction":def["can_auction"].as_bool(),"canTrade":def["can_trade"].as_bool(),"raritySource":if item["rarity"].is_null(){Value::Null}else{json!("inventory_footer")}});
+        merge(item, extra)
+    }
 }
 pub fn huntaxe(items: &Value) -> Value {
-    let reports = arr(items)
+    let reports = items
+        .as_array()
         .into_iter()
+        .flatten()
         .filter(|i| {
             ([
                 "VENATOR_GENESIS",

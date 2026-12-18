@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod normalize;
 pub mod progression;
 pub mod service;
+pub mod snapshot;
 pub mod systems;
 pub mod types;
 pub mod upstream;
